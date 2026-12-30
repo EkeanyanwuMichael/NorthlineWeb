@@ -1,0 +1,90 @@
+name: Capture live Northline previews
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'public/**'
+      - '.github/workflows/preview-screenshots.yml'
+permissions:
+  contents: write
+concurrency:
+  group: northline-preview-screenshots
+  cancel-in-progress: false
+jobs:
+  screenshots:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Determine new or modified preview pages
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            git diff --name-only --diff-filter=AM "$BEFORE" "$GITHUB_SHA" -- public/ | grep -E '^public/[a-z0-9-]+\.html$' | grep -v '^public/index.html$' > "$RUNNER_TEMP/pages.txt" || true
+          else
+            find public -maxdepth 1 -type f -name '*.html' ! -name index.html > "$RUNNER_TEMP/pages.txt"
+          fi
+          if [ ! -s "$RUNNER_TEMP/pages.txt" ]; then printf '%s\n' public/greenhound.html > "$RUNNER_TEMP/pages.txt"; fi
+          mkdir -p "$RUNNER_TEMP/captures"
+      - name: Install the browser renderer
+        run: |
+          npm install --no-save --ignore-scripts playwright@1.51.1
+          npx playwright install --with-deps chromium
+      - name: Verify production and capture actual live pages
+        env:
+          OUTPUT: ${{ runner.temp }}/captures
+          PAGES_FILE: ${{ runner.temp }}/pages.txt
+        run: |
+          node --input-type=module <<'JS'
+          import { chromium } from 'playwright';
+          import { readFile, writeFile } from 'node:fs/promises';
+          import { basename, join } from 'node:path';
+          const targets = (await readFile(process.env.PAGES_FILE, 'utf8')).trim().split('\n').filter(Boolean);
+          const browser = await chromium.launch();
+          try {
+            for (const file of targets) {
+              const slug = basename(file, '.html');
+              if (!/^[a-z0-9-]+$/.test(slug)) throw new Error('Invalid preview slug');
+              const url = 'https://northlineweb-e1v.pages.dev/' + slug;
+              const source = await readFile(file, 'utf8');
+              const page = await browser.newPage({ viewport: {width:1280,height:900}, deviceScaleFactor:1 });
+              let matched = false;
+              for (let attempt = 0; attempt < 24; attempt++) {
+                try {
+                  const res = await page.goto(url, {waitUntil:'load',timeout:15000});
+                  if (res && res.ok() && (await res.text()).trim() === source.trim()) { matched = true; break; }
+                } catch {}
+                await new Promise(r => setTimeout(r, 10000));
+              }
+              if (!matched) throw new Error('Production did not exactly match committed HTML: ' + slug);
+              await page.evaluate(async () => { await document.fonts.ready; for(const img of document.images) { img.loading='eager'; } });
+              await page.waitForFunction(() => [...document.images].every(img => img.complete && img.naturalWidth > 0), {timeout:20000});
+              await page.screenshot({path:join(process.env.OUTPUT,slug+'.jpg'),type:'jpeg',quality:80,fullPage:false});
+              await writeFile(join(process.env.OUTPUT,slug+'.json'), JSON.stringify({commit:process.env.GITHUB_SHA,url,title:await page.title(),width:1280,height:900},null,2)+'\n');
+              await page.close();
+            }
+          } finally { await browser.close(); }
+          JS
+      - name: Save screenshots on a separate non-deployment branch
+        run: |
+          mkdir -p "$RUNNER_TEMP/screenshot-worktree"
+          if git fetch origin preview-screenshots; then
+            git worktree add --detach "$RUNNER_TEMP/screenshot-worktree" FETCH_HEAD
+          else
+            git worktree add --detach "$RUNNER_TEMP/screenshot-worktree" HEAD
+            git -C "$RUNNER_TEMP/screenshot-worktree" switch --orphan preview-screenshots
+          fi
+          cp "$RUNNER_TEMP/captures/"* "$RUNNER_TEMP/screenshot-worktree/"
+          cd "$RUNNER_TEMP/screenshot-worktree"
+          git config user.name "Northline automated preview capture"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- '*.jpg' '*.json'
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Capture verified live previews for ${GITHUB_SHA}"
+          git push origin HEAD:refs/heads/preview-screenshots
