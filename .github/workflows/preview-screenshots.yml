@@ -12,7 +12,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   screenshots:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -64,7 +64,7 @@ jobs:
               }
               if (!matched) throw new Error('Production did not exactly match committed HTML: ' + slug);
               await page.evaluate(async () => { await document.fonts.ready; for(const img of document.images) { img.loading='eager'; } });
-              await page.waitForFunction(() => [...document.images].every(img => img.complete && img.naturalWidth > 0), {timeout:20000});
+              await page.waitForFunction(() => [...document.images].every(img => img.complete && img.naturalWidth > 0), undefined, {timeout:20000});
               await page.screenshot({path:join(process.env.OUTPUT,slug+'.jpg'),type:'jpeg',quality:80,fullPage:false});
               await writeFile(join(process.env.OUTPUT,slug+'.json'), JSON.stringify({commit:process.env.GITHUB_SHA,url,title:await page.title(),width:1280,height:900},null,2)+'\n');
               await page.close();
